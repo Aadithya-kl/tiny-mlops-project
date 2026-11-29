@@ -3,7 +3,7 @@
 Stage 4 (release): package a gate-approved model for over-the-air delivery to the ESP32.
 
     python ml_pipeline/package_model.py --version 57 \
-        --base-url https://github.com/Bathri007/tiny-mlops-project/releases/download/model-v57
+        --base-url https://github.com/Aadithya-kl/tiny-mlops-project/releases/download/model-v57
 
 writes dist/:
     model.tflite      the INT8 KD student, byte-identical to the one CI gated and simulated

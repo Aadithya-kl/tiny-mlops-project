@@ -4,8 +4,12 @@
 #include <FS.h>
 #include <LittleFS.h>
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace tinymlops {
 
@@ -89,6 +93,35 @@ bool ModelStore::read_file(const char* path, AlignedBuffer* buf) {
     return false;
   }
   return true;
+}
+
+bool ModelStore::write_file(const char* path, const uint8_t* data, size_t len) {
+  if (!mounted_) return false;
+  char full[64];
+  snprintf(full, sizeof(full), "/littlefs%s", path);  // LittleFS.begin() mounts at /littlefs
+  const int fd = ::open(full, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+  if (fd < 0) {
+    Serial.printf("[STORE] open %s failed errno=%d\n", full, errno);
+    return false;
+  }
+  size_t done = 0;
+  int write_errno = 0;
+  while (done < len) {
+    const int w = ::write(fd, data + done, len - done);
+    if (w <= 0) {
+      write_errno = errno;
+      break;
+    }
+    done += (size_t)w;
+  }
+  const int sync_rc = ::fsync(fd);
+  const int close_rc = ::close(fd);
+  struct stat st;
+  const long stored = ::stat(full, &st) == 0 ? (long)st.st_size : -1;
+  const bool ok = done == len && close_rc == 0 && stored == (long)len;
+  Serial.printf("[STORE] WRITE %s wrote=%u/%u fsync=%d close=%d errno=%d stored=%ld -> %s\n", path, (unsigned)done,
+                (unsigned)len, sync_rc, close_rc, write_errno, stored, ok ? "OK" : "FAILED");
+  return ok;
 }
 
 bool ModelStore::remove_slot(char slot) {

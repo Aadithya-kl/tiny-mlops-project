@@ -46,6 +46,11 @@ class Deployment {
   uint16_t vector_count() const { return vectors_.count; }
   int num_classes() const { return vectors_.num_classes; }
   size_t image_size() const { return vectors_.image_size; }
+  // Quantization of the active model's input and output (from the vectors that came with it).
+  float input_scale() const { return vectors_.input_scale; }
+  int input_zero_point() const { return (int)vectors_.input_zero_point; }
+  float output_scale() const { return vectors_.output_scale; }
+  int output_zero_point() const { return (int)vectors_.output_zero_point; }
 
   ActiveState state() const { return state_; }
   const char* runtime_sha() const { return runtime_sha_; }

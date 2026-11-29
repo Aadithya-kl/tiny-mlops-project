@@ -27,9 +27,14 @@ int32_t g_checks = 0;
 constexpr size_t kManifestMax = 4096;
 constexpr uint32_t kHttpTimeoutMs = 20000;
 
+void event(const char* status, const char* detail) {
+  if (g_cfg.on_event) g_cfg.on_event(status, detail);
+}
+
 void result(const char* status, const char* detail, int32_t version) {
   strlcpy(g_last_status, status, sizeof(g_last_status));
   strlcpy(g_last_detail, detail, sizeof(g_last_detail));
+  event(status, detail);
   const ActiveState s = g_dep->state();
   Serial.printf("[TINYMLOPS_OTA_RESULT] STATUS=%s MANIFEST_VERSION=%ld ACTIVE_VERSION=%ld ACTIVE_SLOT=%c REASON=%s\n",
                 status, (long)version, (long)s.version, s.slot, detail);
@@ -49,6 +54,7 @@ void blink(int times, int on_ms, int off_ms) {
 bool wifi_up() {
   if (WiFi.status() == WL_CONNECTED) return true;
   Serial.printf("[OTA] WIFI connecting to \"%s\" ...\n", g_cfg.wifi_ssid);
+  event("WIFI", "connecting");
   WiFi.mode(WIFI_STA);
   // Wokwi's virtual access point lives on channel 6; passing it skips the channel scan there.
   if (strcmp(g_cfg.wifi_ssid, "Wokwi-GUEST") == 0) WiFi.begin(g_cfg.wifi_ssid, g_cfg.wifi_password, 6);
@@ -138,37 +144,67 @@ int https_get(const char* url, int32_t max_bytes, Sink sink, int32_t* total) {
   return (len < 0 || got == len) ? HTTP_CODE_OK : -4;
 }
 
-// Streams url -> path while hashing; true only if size and SHA-256 both match.
+// Downloads url into RAM while hashing, and stores it only if size and SHA-256 both match.
 bool download(const char* what, const char* url, const char* path, int32_t expect_size, const char* expect_sha) {
-  File f = LittleFS.open(path, "w");
-  if (!f) {
-    Serial.printf("[OTA] DOWNLOAD %s FAILED: cannot open %s\n", what, path);
+  uint8_t* data = static_cast<uint8_t*>(malloc((size_t)expect_size));
+  if (!data) {
+    Serial.printf("[OTA] DOWNLOAD %s FAILED: no memory for %ld B\n", what, (long)expect_size);
     return false;
   }
   Sha256 sha;
+  size_t fill = 0;
   int32_t total = 0;
   const uint32_t t0 = millis();
   const int code = https_get(url, expect_size, [&](const uint8_t* d, size_t n) {
+    if (fill + n > (size_t)expect_size) return false;
+    memcpy(data + fill, d, n);
+    fill += n;
     sha.update(d, n);
-    return f.write(d, n) == n;
+    return true;
   }, &total);
-  f.close();
   char hex[65];
   sha.final_hex(hex);
   if (code != HTTP_CODE_OK || total != expect_size) {
     Serial.printf("[OTA] DOWNLOAD %s FAILED: http=%d bytes=%ld/%ld\n", what, code, (long)total, (long)expect_size);
+    free(data);
     return false;
   }
-  const bool ok = strcmp(hex, expect_sha) == 0;
+  bool ok = strcmp(hex, expect_sha) == 0;
   Serial.printf("[OTA] DOWNLOAD %s %ld B in %lu ms -> %s SHA256=%s\n", what, (long)total,
                 (unsigned long)(millis() - t0), ok ? "SHA_OK" : "SHA_MISMATCH", hex);
-  return ok;
+  // Written after the HTTPS connection is closed, from one buffer, in one go.
+  if (ok) ok = g_store->write_file(path, data, fill);
+  free(data);
+  if (!ok) return false;
+
+  // The hash above is of the bytes as they arrived. Read the file back and hash what is actually
+  // stored, so a write that did not reach flash intact is caught here, with enough detail to debug.
+  File r = LittleFS.open(path, "r");
+  const size_t stored = r ? r.size() : 0;
+  Sha256 at_rest;
+  uint8_t blk[512], head[8] = {0};
+  size_t seen = 0;
+  while (r) {  // until end of file, not until the reported size, so a wrong size shows up too
+    const size_t n = r.read(blk, sizeof(blk));
+    if (n == 0) break;
+    if (seen == 0) memcpy(head, blk, n < sizeof(head) ? n : sizeof(head));
+    at_rest.update(blk, n);
+    seen += n;
+  }
+  if (r) r.close();
+  at_rest.final_hex(hex);
+  const bool intact = seen == (size_t)expect_size && strcmp(hex, expect_sha) == 0;
+  Serial.printf("[OTA] STORED %s size=%u read=%u head=%02x%02x%02x%02x%02x%02x%02x%02x -> %s SHA256=%s\n", what,
+                (unsigned)stored, (unsigned)seen, head[0], head[1], head[2], head[3], head[4], head[5], head[6],
+                head[7], intact ? "INTACT" : "CORRUPT", hex);
+  return intact;
 }
 
 void check_once() {
   ++g_checks;
   Serial.printf("[OTA] CHECK #%ld manifest=%s\n", (long)g_checks, g_cfg.manifest_url);
   if (!wifi_up()) return result("ERROR", "wifi_unavailable", 0);
+  event("CHECKING", "");
   if (!g_cfg.tls_insecure && !time_synced()) return result("ERROR", "ntp_failed", 0);
 
   // 1) manifest
@@ -195,7 +231,15 @@ void check_once() {
 
   // 2) decide
   const ActiveState cur = g_dep->state();
-  const int32_t max_model = (int32_t)ESP.getMaxAllocHeap() - 64 * 1024;  // keep room for TLS buffers
+  // The model is loaded into one heap block, so it must fit the largest free block (with a little
+  // slack for the vectors loaded next to it); and the HTTPS downloads need ~50 KB of heap in total,
+  // though not in one piece. Demanding "largest block - 64 KB" rejected an 18 KB model on a real
+  // board once WiFi, the web server and the display had fragmented the heap.
+  const int32_t largest = (int32_t)ESP.getMaxAllocHeap(), free_heap = (int32_t)ESP.getFreeHeap();
+  int32_t max_model = largest - 16 * 1024;
+  if (free_heap - 64 * 1024 < max_model) max_model = free_heap - 64 * 1024;
+  Serial.printf("[OTA] HEAP free=%ld largest_block=%ld -> max_model=%ld B\n", (long)free_heap, (long)largest,
+                (long)max_model);
   const OtaDecision d =
       decide_update(m, cur.version, cur.sha, g_cfg.firmware_version, g_cfg.supported_ops, max_model);
   Serial.printf("[OTA] DECISION %s (%s) current=%s v%ld\n",
@@ -210,6 +254,7 @@ void check_once() {
   ModelStore::model_path(slot, mpath, sizeof(mpath));
   ModelStore::vectors_path(slot, vpath, sizeof(vpath));
   Serial.printf("[OTA] DOWNLOADING %s into slot %c\n", m.tag, slot);
+  event("DOWNLOADING", m.tag);
   blink(2, 80, 80);
   if (!download("model", m.model_url, mpath, m.model_size, m.model_sha256) ||
       !download("vectors", m.vectors_url, vpath, m.vectors_size, m.vectors_sha256)) {
@@ -261,6 +306,9 @@ void ota_start(Deployment* deployment, ModelStore* store, const OtaConfig& cfg) 
 void ota_trigger() {
   if (g_task) xTaskNotifyGive(g_task);
 }
+
+const char* ota_last_status() { return g_last_status; }
+const char* ota_last_detail() { return g_last_detail; }
 
 void ota_print_status() {
   Serial.printf("[OTA] STATUS last=%s reason=%s checks=%ld wifi=%s ip=%s\n", g_last_status, g_last_detail,

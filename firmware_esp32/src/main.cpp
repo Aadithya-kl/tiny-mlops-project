@@ -1,7 +1,8 @@
 // =============================================================================
 //  TinyMLOps inference firmware - knowledge-distilled MNIST student CNN
 //  (14,410 params, full-INT8) on ESP32-WROOM-32 + TensorFlow Lite Micro,
-//  with over-the-air (WiFi) MODEL updates from GitHub Releases.
+//  with over-the-air (WiFi) MODEL updates from GitHub Releases, a 240x240 status
+//  display (display.h) and a web page for drawing digits (web_ui.h).
 // =============================================================================
 //  Boot
 //    1. Mount LittleFS, read /state.txt, run the active model (slot A/B) or the
@@ -18,17 +19,20 @@
 //    BIST          full self test        INFO   telemetry      PING -> PONG
 //    OTA           check for a new model now   STATUS  OTA + slot status
 //    FACTORY       switch back to the factory model (persists across reboots)
+//    ROTATE        turn the display picture 90 degrees (to find TINYMLOPS_TFT_ROTATION)
 // =============================================================================
 #include <Arduino.h>
 
 #include <string.h>
 
 #include "deployment.h"
+#include "display.h"
 #include "model_data.h"
 #include "model_runtime.h"
 #include "model_store.h"
 #include "ota_agent.h"
 #include "test_vectors.h"
+#include "web_ui.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -61,7 +65,7 @@
 #endif
 #ifndef TINYMLOPS_MANIFEST_URL
 #define TINYMLOPS_MANIFEST_URL \
-  "https://github.com/Bathri007/tiny-mlops-project/releases/latest/download/manifest.json"
+  "https://github.com/Aadithya-kl/tiny-mlops-project/releases/latest/download/manifest.json"
 #endif
 
 using namespace tinymlops;
@@ -190,6 +194,7 @@ void handle_line(char* line) {
       return;
     }
     respond(r, -1, -1, false);
+    display_note_prediction(r, "serial");
   } else if (strncmp(line, "SELFTEST:", 9) == 0) {
     const int idx = atoi(line + 9);
     InferenceResult r;
@@ -200,6 +205,7 @@ void handle_line(char* line) {
       return;
     }
     respond(r, label, idx, exact);
+    display_note_prediction(r, "selftest");
   } else if (strcmp(line, "BIST") == 0) {
     signal_result(g_deployment.run_bist(true).all_passed());
   } else if (strcmp(line, "INFO") == 0) {
@@ -224,8 +230,12 @@ void handle_line(char* line) {
     const bool ok = g_deployment.force_factory();
     Serial.printf("[STATUS] switched to factory model: %s\n", ok ? "OK" : "FAILED");
     signal_result(g_deployment.run_bist(true).all_passed());
+  } else if (strcmp(line, "ROTATE") == 0) {
+    const int rotation = display_rotate();
+    if (rotation < 0) Serial.println("{\"error\":\"display disabled in this build\"}");
+    else Serial.printf("[DISPLAY] ROTATION=%d (to keep it: -DTINYMLOPS_TFT_ROTATION=%d in platformio.ini)\n", rotation, rotation);
   } else {
-    Serial.println("{\"error\":\"unknown command (INFER:, SELFTEST:<n>, BIST, INFO, PING, OTA, STATUS, FACTORY)\"}");
+    Serial.println("{\"error\":\"unknown command (INFER:, SELFTEST:<n>, BIST, INFO, PING, OTA, STATUS, FACTORY, ROTATE)\"}");
   }
 }
 
@@ -271,6 +281,7 @@ void setup() {
   delay(200);
 
   print_header();
+  display_begin(TINYMLOPS_FW_VERSION);
   if (strcmp(kModelSha256, TINYMLOPS_VECTORS_MODEL_SHA256) != 0) {
     Serial.println("[WARN] model_data.h and test_vectors.h come from different models");
   }
@@ -308,12 +319,19 @@ void setup() {
   cfg.interval_s = TINYMLOPS_OTA_INTERVAL_S;
   cfg.tls_insecure = TINYMLOPS_OTA_TLS_INSECURE;
   cfg.led_pin = TINYMLOPS_LED_PIN;
+  cfg.on_event = display_note_ota;
   ota_start(&g_deployment, &g_store, cfg);
+#else
+  display_note_ota("disabled", "");
 #endif
 }
 
 void loop() {
   poll_serial();
   poll_boot_button();
+#if TINYMLOPS_OTA_ENABLED
+  web_poll(g_deployment, TINYMLOPS_FW_VERSION);  // needs the WiFi connection the OTA agent makes
+#endif
+  display_poll(g_deployment);
   delay(1);
 }

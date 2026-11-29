@@ -22,11 +22,16 @@ struct OtaConfig {
   uint32_t interval_s;
   bool tls_insecure;  // debugging only: skip certificate validation (SHA-256 checks still apply)
   int led_pin;
+  // Optional progress hook, called from the OTA task: ("WIFI","connecting"), ("CHECKING",""),
+  // ("DOWNLOADING","model-v702"), then the final status and reason of each check.
+  void (*on_event)(const char* status, const char* detail) = nullptr;
 };
 
 void ota_start(Deployment* deployment, ModelStore* store, const OtaConfig& cfg);
 void ota_trigger();       // ask the task to check now (non-blocking)
 void ota_print_status();  // last result, WiFi state
+const char* ota_last_status();  // "NOT_RUN", "UPDATED", "UP_TO_DATE", "ROLLED_BACK", "REJECTED", "ERROR"
+const char* ota_last_detail();
 
 }  // namespace tinymlops
 

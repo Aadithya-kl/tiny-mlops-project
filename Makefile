@@ -86,7 +86,7 @@ sim-ota:  ## Wokwi ESP32 downloads the latest published model over WiFi (needs a
 
 package:  ## build a local OTA release package in dist/ (VERSION=n BASE_URL=https://...)
 	$(PYTHON) ml_pipeline/package_model.py --version $${VERSION:-1} \
-	  --base-url $${BASE_URL:-https://github.com/Bathri007/tiny-mlops-project/releases/download/model-v$${VERSION:-1}}
+	  --base-url $${BASE_URL:-https://github.com/Aadithya-kl/tiny-mlops-project/releases/download/model-v$${VERSION:-1}}
 
 ca-roots:  ## regenerate the root CAs the ESP32 trusts for HTTPS downloads
 	$(PYTHON) firmware_esp32/tools/gen_ca_roots.py

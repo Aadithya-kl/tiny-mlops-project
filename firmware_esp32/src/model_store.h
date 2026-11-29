@@ -41,6 +41,10 @@ class ModelStore {
   static void model_path(char slot, char* out, size_t n);
   static void vectors_path(char slot, char* out, size_t n);
   bool read_file(const char* path, AlignedBuffer* buf);
+  // Writes a whole file and confirms its stored size. Goes straight to the file system (open /
+  // write / fsync / close) instead of through a buffered FILE: on a real board the buffered path
+  // lost the last partial 4 KB of an 18.8 KB model when the file was closed.
+  bool write_file(const char* path, const uint8_t* data, size_t len);
   bool remove_slot(char slot);
   size_t total_bytes() const;
   size_t used_bytes() const;
