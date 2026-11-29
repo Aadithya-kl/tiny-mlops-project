@@ -120,9 +120,14 @@ struct Conn {
 
 bool is_redirect(int code) { return code == 301 || code == 302 || code == 303 || code == 307 || code == 308; }
 
-// Sends GET `url` on `c` and returns the HTTP status (negative = transport error). If a kept-open
-// connection turns out to be dead, reconnects once.
-int get(Conn& c, const char* url) {
+// Sends GET `url` on `c` and returns the HTTP status (negative = transport error).
+//
+// A TLS session needs a 16 KB receive buffer in one piece. In the simulator both sessions fit side
+// by side; on a real board, with WiFi, the web server and the display running, the heap is too
+// fragmented for a second one (largest free block about 40 KB). So when a request fails, the
+// other connection is closed as well to make room, and the request is tried once more on a fresh
+// connection. That also covers a kept-open connection the server has dropped.
+int get(Conn& c, const char* url, Conn* other, const char* what) {
   static const char* kHeaders[] = {"Location"};
   int code = -1;
   for (int attempt = 0; attempt < 2; ++attempt) {
@@ -130,15 +135,20 @@ int get(Conn& c, const char* url) {
     c.http.collectHeaders(kHeaders, 1);
     code = c.http.GET();
     if (code > 0) break;
+    char tls[80] = "";
+    c.client.lastError(tls, sizeof(tls));
+    Serial.printf("[OTA] HTTPS %s attempt %d failed: code=%d tls=\"%s\" heap free=%u largest_block=%u\n", what,
+                  attempt + 1, code, tls, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
     c.close();
+    if (other) other->close();
   }
   return code;
 }
 
 // Asks `origin` where `url` really lives. Returns HTTP_CODE_OK with the address to download from
 // in *location (the redirect target, or `url` itself if the host serves it directly).
-int resolve(Conn& origin, const char* url, String* location) {
-  const int code = get(origin, url);
+int resolve(Conn& origin, const char* url, String* location, Conn* other) {
+  const int code = get(origin, url, other, "lookup");
   if (is_redirect(code)) {
     *location = origin.http.header("Location");
     if (origin.http.getSize() == 0) origin.http.end();  // nothing left to read: keep the TLS session
@@ -152,14 +162,14 @@ int resolve(Conn& origin, const char* url, String* location) {
 
 // GETs `url` on `c` and calls sink(chunk) per block. The connection stays open afterwards.
 template <typename Sink>
-int fetch(Conn& c, const char* url, int32_t max_bytes, Sink sink, int32_t* total) {
+int fetch(Conn& c, const char* url, int32_t max_bytes, Sink sink, int32_t* total, Conn* other) {
   String at = url;
-  int code = get(c, at.c_str());
+  int code = get(c, at.c_str(), other, "download");
   for (int hop = 0; hop < 3 && is_redirect(code); ++hop) {  // a further redirect: follow it here
     at = c.http.header("Location");
     c.close();
     if (!at.length()) return -5;
-    code = get(c, at.c_str());
+    code = get(c, at.c_str(), other, "download");
   }
   if (code != HTTP_CODE_OK) {
     c.close();
@@ -215,6 +225,7 @@ struct Blob {
 
 // Downloads `url` into RAM while hashing; true only if size and SHA-256 both match.
 bool download(Conn& c, const char* what, const char* url, int32_t expect_size, const char* expect_sha, Blob* out) {
+  out->len = 0;
   out->data = static_cast<uint8_t*>(malloc((size_t)expect_size));
   if (!out->data) {
     Serial.printf("[OTA] DOWNLOAD %s FAILED: no memory for %ld B\n", what, (long)expect_size);
@@ -229,7 +240,7 @@ bool download(Conn& c, const char* what, const char* url, int32_t expect_size, c
     out->len += n;
     sha.update(d, n);
     return true;
-  }, &total);
+  }, &total, nullptr);
   char hex[65];
   sha.final_hex(hex);
   if (code != HTTP_CODE_OK || total != expect_size) {
@@ -284,13 +295,13 @@ void check_once() {
   size_t jlen = 0;
   int32_t total = 0;
   String location;
-  int code = resolve(*origin, g_cfg.manifest_url, &location);
+  int code = resolve(*origin, g_cfg.manifest_url, &location, assets.get());
   if (code == HTTP_CODE_OK) {
     code = fetch(*assets, location.c_str(), kManifestMax, [&](const uint8_t* d, size_t n) {
       memcpy(json + jlen, d, n);
       jlen += n;
       return true;
-    }, &total);
+    }, &total, origin.get());
   }
   json[jlen] = '\0';
   if (code != HTTP_CODE_OK) {
@@ -337,8 +348,8 @@ void check_once() {
   {
     String model_at, vectors_at;
     Blob model, vectors;
-    ok = resolve(*origin, m.model_url, &model_at) == HTTP_CODE_OK &&
-         resolve(*origin, m.vectors_url, &vectors_at) == HTTP_CODE_OK;
+    ok = resolve(*origin, m.model_url, &model_at, assets.get()) == HTTP_CODE_OK &&
+         resolve(*origin, m.vectors_url, &vectors_at, assets.get()) == HTTP_CODE_OK;
     if (!ok) Serial.println("[OTA] DOWNLOAD FAILED: could not resolve the release file addresses");
     origin.reset();  // done with the first host: frees its TLS buffers before the downloads
     ok = ok && download(*assets, "model", model_at.c_str(), m.model_size, m.model_sha256, &model) &&
