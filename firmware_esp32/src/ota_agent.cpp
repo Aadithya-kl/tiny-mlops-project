@@ -9,6 +9,8 @@
 
 #include <time.h>
 
+#include <memory>
+
 #include "ca_roots.h"
 #include "manifest.h"
 #include "sha256.h"
@@ -88,47 +90,113 @@ bool time_synced() {
   return true;
 }
 
-void configure_tls(WiFiClientSecure* client) {
-  if (g_cfg.tls_insecure) client->setInsecure();
-  else client->setCACert(kCaRoots);
-  client->setTimeout(kHttpTimeoutMs / 1000);
+// One HTTPS connection that is kept open between requests to the same host.
+//
+// A release download is two requests: github.com answers with a redirect to its asset host, which
+// serves the file. Opening a fresh connection for each one cost six TLS handshakes per update
+// (manifest, model, vectors). A handshake is by far the slowest step, about 3 s on the board and
+// close to a minute on the simulated ESP32, where the three downloads no longer fitted the
+// simulator's 5-minute limit. With one connection per host an update needs two handshakes.
+// HTTPClient reuses the session when the next URL has the same host and reconnects on its own
+// when the server has closed it.
+struct Conn {
+  WiFiClientSecure client;
+  HTTPClient http;
+  Conn() {
+    if (g_cfg.tls_insecure) client.setInsecure();
+    else client.setCACert(kCaRoots);
+    client.setTimeout(kHttpTimeoutMs / 1000);
+    http.setReuse(true);
+    http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);  // followed by hand, see resolve()
+    http.setTimeout(kHttpTimeoutMs);
+    http.setUserAgent("tinymlops-esp32");
+  }
+  void close() {
+    http.end();
+    client.stop();
+  }
+  ~Conn() { close(); }
+};
+
+bool is_redirect(int code) { return code == 301 || code == 302 || code == 303 || code == 307 || code == 308; }
+
+// Sends GET `url` on `c` and returns the HTTP status (negative = transport error).
+//
+// A TLS session needs a 16 KB receive buffer in one piece. In the simulator both sessions fit side
+// by side; on a real board, with WiFi, the web server and the display running, the heap is too
+// fragmented for a second one (largest free block about 40 KB). So when a request fails, the
+// other connection is closed as well to make room, and the request is tried once more on a fresh
+// connection. That also covers a kept-open connection the server has dropped.
+int get(Conn& c, const char* url, Conn* other, const char* what) {
+  static const char* kHeaders[] = {"Location"};
+  int code = -1;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (!c.http.begin(c.client, url)) return -1;
+    c.http.collectHeaders(kHeaders, 1);
+    code = c.http.GET();
+    if (code > 0) break;
+    char tls[80] = "";
+    c.client.lastError(tls, sizeof(tls));
+    Serial.printf("[OTA] HTTPS %s attempt %d failed: code=%d tls=\"%s\" heap free=%u largest_block=%u\n", what,
+                  attempt + 1, code, tls, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+    c.close();
+    if (other) other->close();
+  }
+  return code;
 }
 
-// GETs `url` (following GitHub's redirect to its asset host) and calls sink(chunk) per block.
+// Asks `origin` where `url` really lives. Returns HTTP_CODE_OK with the address to download from
+// in *location (the redirect target, or `url` itself if the host serves it directly).
+int resolve(Conn& origin, const char* url, String* location, Conn* other) {
+  const int code = get(origin, url, other, "lookup");
+  if (is_redirect(code)) {
+    *location = origin.http.header("Location");
+    if (origin.http.getSize() == 0) origin.http.end();  // nothing left to read: keep the TLS session
+    else origin.close();                                // a redirect with a body: start clean next time
+    return location->length() ? HTTP_CODE_OK : -5;
+  }
+  origin.close();  // not a redirect: drop whatever body is on the wire
+  if (code == HTTP_CODE_OK) *location = url;
+  return code;
+}
+
+// GETs `url` on `c` and calls sink(chunk) per block. The connection stays open afterwards.
 template <typename Sink>
-int https_get(const char* url, int32_t max_bytes, Sink sink, int32_t* total) {
-  WiFiClientSecure client;
-  configure_tls(&client);
-  HTTPClient http;
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  http.setTimeout(kHttpTimeoutMs);
-  http.setUserAgent("tinymlops-esp32");
-  if (!http.begin(client, url)) return -1;
-  const int code = http.GET();
+int fetch(Conn& c, const char* url, int32_t max_bytes, Sink sink, int32_t* total, Conn* other) {
+  String at = url;
+  int code = get(c, at.c_str(), other, "download");
+  for (int hop = 0; hop < 3 && is_redirect(code); ++hop) {  // a further redirect: follow it here
+    at = c.http.header("Location");
+    c.close();
+    if (!at.length()) return -5;
+    code = get(c, at.c_str(), other, "download");
+  }
   if (code != HTTP_CODE_OK) {
-    http.end();
+    c.close();
     return code;
   }
-  const int len = http.getSize();  // -1 when chunked
+  const int len = c.http.getSize();  // -1 when chunked
   if (len > max_bytes) {
-    http.end();
+    c.close();
     return -2;
   }
-  WiFiClient* stream = http.getStreamPtr();
+  WiFiClient* stream = c.http.getStreamPtr();
   uint8_t chunk[1024];
   int32_t got = 0;
   uint32_t last_data = millis();
-  while (http.connected() && (len < 0 || got < len)) {
+  while (c.http.connected() && (len < 0 || got < len)) {
     const size_t avail = stream->available();
     if (avail) {
-      const int n = stream->readBytes(chunk, avail > sizeof(chunk) ? sizeof(chunk) : avail);
+      size_t want = avail > sizeof(chunk) ? sizeof(chunk) : avail;
+      if (len >= 0 && want > (size_t)(len - got)) want = (size_t)(len - got);
+      const int n = stream->readBytes(chunk, want);
       if (n <= 0) break;
       if (got + n > max_bytes) {
-        http.end();
+        c.close();
         return -2;
       }
       if (!sink(chunk, (size_t)n)) {
-        http.end();
+        c.close();
         return -3;
       }
       got += n;
@@ -139,46 +207,56 @@ int https_get(const char* url, int32_t max_bytes, Sink sink, int32_t* total) {
       delay(2);
     }
   }
-  http.end();
   *total = got;
-  return (len < 0 || got == len) ? HTTP_CODE_OK : -4;
+  if (len >= 0 && got == len) {
+    c.http.end();  // whole body read: the session can be reused
+    return HTTP_CODE_OK;
+  }
+  c.close();
+  return len < 0 ? HTTP_CODE_OK : -4;
 }
 
-// Downloads url into RAM while hashing, and stores it only if size and SHA-256 both match.
-bool download(const char* what, const char* url, const char* path, int32_t expect_size, const char* expect_sha) {
-  uint8_t* data = static_cast<uint8_t*>(malloc((size_t)expect_size));
-  if (!data) {
+// A downloaded file held in RAM until every connection is closed and it can be written to flash.
+struct Blob {
+  uint8_t* data = nullptr;
+  size_t len = 0;
+  ~Blob() { free(data); }
+};
+
+// Downloads `url` into RAM while hashing; true only if size and SHA-256 both match.
+bool download(Conn& c, const char* what, const char* url, int32_t expect_size, const char* expect_sha, Blob* out) {
+  out->len = 0;
+  out->data = static_cast<uint8_t*>(malloc((size_t)expect_size));
+  if (!out->data) {
     Serial.printf("[OTA] DOWNLOAD %s FAILED: no memory for %ld B\n", what, (long)expect_size);
     return false;
   }
   Sha256 sha;
-  size_t fill = 0;
   int32_t total = 0;
   const uint32_t t0 = millis();
-  const int code = https_get(url, expect_size, [&](const uint8_t* d, size_t n) {
-    if (fill + n > (size_t)expect_size) return false;
-    memcpy(data + fill, d, n);
-    fill += n;
+  const int code = fetch(c, url, expect_size, [&](const uint8_t* d, size_t n) {
+    if (out->len + n > (size_t)expect_size) return false;
+    memcpy(out->data + out->len, d, n);
+    out->len += n;
     sha.update(d, n);
     return true;
-  }, &total);
+  }, &total, nullptr);
   char hex[65];
   sha.final_hex(hex);
   if (code != HTTP_CODE_OK || total != expect_size) {
     Serial.printf("[OTA] DOWNLOAD %s FAILED: http=%d bytes=%ld/%ld\n", what, code, (long)total, (long)expect_size);
-    free(data);
     return false;
   }
-  bool ok = strcmp(hex, expect_sha) == 0;
+  const bool ok = strcmp(hex, expect_sha) == 0;
   Serial.printf("[OTA] DOWNLOAD %s %ld B in %lu ms -> %s SHA256=%s\n", what, (long)total,
                 (unsigned long)(millis() - t0), ok ? "SHA_OK" : "SHA_MISMATCH", hex);
-  // Written after the HTTPS connection is closed, from one buffer, in one go.
-  if (ok) ok = g_store->write_file(path, data, fill);
-  free(data);
-  if (!ok) return false;
+  return ok;
+}
 
-  // The hash above is of the bytes as they arrived. Read the file back and hash what is actually
-  // stored, so a write that did not reach flash intact is caught here, with enough detail to debug.
+// Writes a verified download to flash, then reads the file back and hashes what is actually
+// stored, so a write that did not reach flash intact is caught here.
+bool store(const char* what, const char* path, const Blob& blob, const char* expect_sha) {
+  if (!g_store->write_file(path, blob.data, blob.len)) return false;
   File r = LittleFS.open(path, "r");
   const size_t stored = r ? r.size() : 0;
   Sha256 at_rest;
@@ -192,8 +270,9 @@ bool download(const char* what, const char* url, const char* path, int32_t expec
     seen += n;
   }
   if (r) r.close();
+  char hex[65];
   at_rest.final_hex(hex);
-  const bool intact = seen == (size_t)expect_size && strcmp(hex, expect_sha) == 0;
+  const bool intact = seen == blob.len && strcmp(hex, expect_sha) == 0;
   Serial.printf("[OTA] STORED %s size=%u read=%u head=%02x%02x%02x%02x%02x%02x%02x%02x -> %s SHA256=%s\n", what,
                 (unsigned)stored, (unsigned)seen, head[0], head[1], head[2], head[3], head[4], head[5], head[6],
                 head[7], intact ? "INTACT" : "CORRUPT", hex);
@@ -207,15 +286,23 @@ void check_once() {
   event("CHECKING", "");
   if (!g_cfg.tls_insecure && !time_synced()) return result("ERROR", "ntp_failed", 0);
 
+  // On the heap: two TLS client objects are too large for this task's stack.
+  std::unique_ptr<Conn> origin(new Conn());  // the host in the URLs (github.com)
+  std::unique_ptr<Conn> assets(new Conn());  // the host it redirects to
+
   // 1) manifest
   static char json[kManifestMax + 1];
   size_t jlen = 0;
   int32_t total = 0;
-  const int code = https_get(g_cfg.manifest_url, kManifestMax, [&](const uint8_t* d, size_t n) {
-    memcpy(json + jlen, d, n);
-    jlen += n;
-    return true;
-  }, &total);
+  String location;
+  int code = resolve(*origin, g_cfg.manifest_url, &location, assets.get());
+  if (code == HTTP_CODE_OK) {
+    code = fetch(*assets, location.c_str(), kManifestMax, [&](const uint8_t* d, size_t n) {
+      memcpy(json + jlen, d, n);
+      jlen += n;
+      return true;
+    }, &total, origin.get());
+  }
   json[jlen] = '\0';
   if (code != HTTP_CODE_OK) {
     char why[40];
@@ -231,13 +318,14 @@ void check_once() {
 
   // 2) decide
   const ActiveState cur = g_dep->state();
-  // The model is loaded into one heap block, so it must fit the largest free block (with a little
-  // slack for the vectors loaded next to it); and the HTTPS downloads need ~50 KB of heap in total,
-  // though not in one piece. Demanding "largest block - 64 KB" rejected an 18 KB model on a real
-  // board once WiFi, the web server and the display had fragmented the heap.
+  // Loading a model needs it twice in RAM for a moment (download buffer, then the copy the
+  // interpreter runs from) plus its vectors and working room, so that much must be free in total.
+  // Both connections are open here, so their TLS buffers are already taken out of the number.
+  // Whether one block is large enough is settled by the allocation itself: if it fails, the
+  // update is abandoned and the active model stays. (An earlier rule, "largest block - 64 KB",
+  // rejected an 18 KB model on a real board once WiFi and the web server had fragmented the heap.)
   const int32_t largest = (int32_t)ESP.getMaxAllocHeap(), free_heap = (int32_t)ESP.getFreeHeap();
-  int32_t max_model = largest - 16 * 1024;
-  if (free_heap - 64 * 1024 < max_model) max_model = free_heap - 64 * 1024;
+  const int32_t max_model = (free_heap - 24 * 1024) / 2;
   Serial.printf("[OTA] HEAP free=%ld largest_block=%ld -> max_model=%ld B\n", (long)free_heap, (long)largest,
                 (long)max_model);
   const OtaDecision d =
@@ -248,7 +336,7 @@ void check_once() {
   if (d.action == OtaAction::kUpToDate) return result("UP_TO_DATE", d.reason, m.version);
   if (d.action == OtaAction::kReject) return result("REJECTED", d.reason, m.version);
 
-  // 3) download into the idle slot
+  // 3) download both files into RAM, close every connection, then write the idle slot
   const char slot = ModelStore::other_slot(cur.slot);
   char mpath[32], vpath[32];
   ModelStore::model_path(slot, mpath, sizeof(mpath));
@@ -256,8 +344,20 @@ void check_once() {
   Serial.printf("[OTA] DOWNLOADING %s into slot %c\n", m.tag, slot);
   event("DOWNLOADING", m.tag);
   blink(2, 80, 80);
-  if (!download("model", m.model_url, mpath, m.model_size, m.model_sha256) ||
-      !download("vectors", m.vectors_url, vpath, m.vectors_size, m.vectors_sha256)) {
+  bool ok;
+  {
+    String model_at, vectors_at;
+    Blob model, vectors;
+    ok = resolve(*origin, m.model_url, &model_at, assets.get()) == HTTP_CODE_OK &&
+         resolve(*origin, m.vectors_url, &vectors_at, assets.get()) == HTTP_CODE_OK;
+    if (!ok) Serial.println("[OTA] DOWNLOAD FAILED: could not resolve the release file addresses");
+    origin.reset();  // done with the first host: frees its TLS buffers before the downloads
+    ok = ok && download(*assets, "model", model_at.c_str(), m.model_size, m.model_sha256, &model) &&
+         download(*assets, "vectors", vectors_at.c_str(), m.vectors_size, m.vectors_sha256, &vectors);
+    assets.reset();  // nothing is written to flash while a connection is open
+    ok = ok && store("model", mpath, model, m.model_sha256) && store("vectors", vpath, vectors, m.vectors_sha256);
+  }
+  if (!ok) {
     g_store->remove_slot(slot);
     blink(10, 50, 50);
     return result("REJECTED", "download_or_sha_failed", m.version);  // active model never touched
