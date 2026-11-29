@@ -40,7 +40,12 @@ bool Deployment::load_slot(char slot, const char* expected_model_sha, const char
   if (!store_.read_file(path, vecs)) { *reason = "vectors_file_missing"; model->release(); return false; }
   char sha[65];
   sha256_hex(model->data, model->len, sha);
-  if (expected_model_sha && strcmp(sha, expected_model_sha) != 0) { *reason = "model_sha_mismatch"; goto fail; }
+  if (expected_model_sha && strcmp(sha, expected_model_sha) != 0) {
+    Serial.printf("[DEPLOY] slot %c model: %u B at %p, SHA256=%s, expected %s\n", slot, (unsigned)model->len,
+                  model->data, sha, expected_model_sha);
+    *reason = "model_sha_mismatch";
+    goto fail;
+  }
   if (expected_vectors_sha) {
     sha256_hex(vecs->data, vecs->len, sha);
     if (strcmp(sha, expected_vectors_sha) != 0) { *reason = "vectors_sha_mismatch"; goto fail; }

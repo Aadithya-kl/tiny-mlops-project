@@ -2,7 +2,8 @@
 Host tests for the ESP32 over-the-air (OTA) model update path.
 
 The firmware's platform-independent core (firmware_esp32/lib/tinymlops_core: SHA-256, the TMV1
-vector pack, the manifest reader and the update decision) is compiled with g++ into a small CLI
+vector pack, the manifest reader, the update decision, and the display layout + web-page input
+conversion) is compiled with g++ into a small CLI
 and checked against the Python side that produces releases (ml_pipeline/package_model.py).
 So the exact C++ the ESP32 runs is tested without hardware, locally and in CI.
 """
@@ -181,3 +182,47 @@ def test_package_model_release_is_understood_by_the_device_code(cli, tmp_path, f
     true_labels = [v["label"] for v in golden["vectors"]]
     assert (pack["labels"] == true_labels) == (fault != "selftest")  # 'selftest' fault: BIST must fail
     assert man["model_size"] == len(model) and man["vectors_size"] == len(vectors)
+
+
+# --------------------------------------------------------------------------- display + web page helpers
+@pytest.mark.parametrize("screen", ["splash", "ready", "result"])
+def test_display_screens_fill_the_panel_and_stay_inside_it(cli, tmp_path, screen):
+    out = tmp_path / f"{screen}.ppm"
+    info = json.loads(run(cli, "ui", screen, out))
+    assert info == {"clipped": 0, "undrawn": 0}  # nothing drawn off-screen, no pixel left over from before
+    header, size, maxval, pixels = out.read_bytes().split(b"\n", 3)
+    assert (header, size, maxval) == (b"P6", b"240 240", b"255")
+    img = np.frombuffer(pixels, np.uint8).reshape(240, 240, 3)
+    assert len(np.unique(img.reshape(-1, 3), axis=0)) >= 3  # background + at least two text colours
+
+
+def test_result_screen_differs_from_ready_only_in_the_prediction_area(cli, tmp_path):
+    imgs = []
+    for screen in ("ready", "result"):
+        out = tmp_path / f"{screen}.ppm"
+        run(cli, "ui", screen, out)
+        imgs.append(np.frombuffer(out.read_bytes().split(b"\n", 3)[3], np.uint8).reshape(240, 240, 3))
+    changed_rows = np.where((imgs[0] != imgs[1]).any(axis=(1, 2)))[0]
+    assert changed_rows.min() >= 28 and changed_rows.max() < 172
+
+
+def test_web_pixels_are_quantized_like_the_training_pipeline(cli):
+    px = np.arange(256, dtype=np.uint8)
+    got = [int(v) for v in run(cli, "quant", px.tobytes().hex(), repr(1 / 255.0), -128).split(",")]
+    want = np.clip(np.round(px / 255.0 / (1 / 255.0)) - 128, -128, 127).astype(int).tolist()
+    assert got == want == list(range(-128, 128))
+    assert run(cli, "quant", "00FFff80", 0.00392156886, -128) == "-128,127,127,0"
+
+
+@pytest.mark.parametrize("bad", ["0", "0g", "zz00", "00 1"])
+def test_web_pixels_reject_anything_but_hex_pairs(cli, bad):
+    assert run(cli, "quant", bad, 0.00392156886, -128) == "error"
+
+
+def test_softmax_percent_matches_numpy(cli):
+    logits = np.array([-128, -40, -12, 0, 35, 90, 127, 127, 3, -77])
+    scale, zp = 0.216626316, -12
+    got = np.array([float(v) for v in run(cli, "softmax", scale, zp, *logits).split(",")])
+    real = (logits - zp) * scale
+    want = 100 * np.exp(real - real.max()) / np.exp(real - real.max()).sum()
+    assert np.allclose(got, want, atol=1e-3) and abs(got.sum() - 100) < 1e-2

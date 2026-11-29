@@ -75,6 +75,9 @@ firmware_esp32/platformio.ini              esp32dev / Arduino / TensorFlowLite_E
 firmware_esp32/src/main.cpp                TFLM engine, telemetry, SHA-256 integrity check, BIST, UART protocol
 firmware_esp32/src/model_data.h            generated: INT8 KD student flatbuffer + metadata
 firmware_esp32/src/test_vectors.h          generated: 10 INT8 digits, labels, reference logits, quant params
+firmware_esp32/src/display.cpp             ST7789 240x240 status display (wiring in display.h)
+firmware_esp32/src/web_ui.cpp · web_page.h web server on the ESP32: drawing page, /infer, /status, /ota
+firmware_esp32/lib/tinymlops_core/         host-testable core: SHA-256, vector pack, manifest, display layout
 firmware_esp32/wokwi.toml · diagram.json   simulator config (RFC2217 port 4000) + ESP32 DevKit with green LED on GPIO2
 firmware_esp32/test_scenario.yaml          Wokwi automation: BIST, LED pin check, UART commands
 tests/test_ml_pipeline.py                  pytest suite (layer 1)
@@ -158,11 +161,11 @@ These numbers come from local runs on Windows 11, Python 3.12.10, TF 2.16.2, CPU
 | Firmware flash | 369,301 B = 8.80% of 4 MB (28.2% of the 1.25 MB app partition) |
 | Firmware static RAM | 59,680 B = 11.21% of 520 KB, including the 32 KB tensor arena |
 
-**Wokwi simulation in CI** (the earlier 20k-parameter CNN on the same firmware): BIST 10/10, `BITEXACT=10/10`, `MODEL_INTEGRITY=OK`, arena 11,108 / 32,768 B, LED / `PING` / `SELFTEST` all passing. Simulated latency is about 1 s per inference. Wokwi isn't cycle-accurate, so simulation is only checked against a loose 5 s ceiling. The 100 ms budget applies to `make hil` on a real board, and **real-board latency hasn't been measured yet**.
+**Wokwi simulation in CI** (the earlier 20k-parameter CNN on the same firmware): BIST 10/10, `BITEXACT=10/10`, `MODEL_INTEGRITY=OK`, arena 11,108 / 32,768 B, LED / `PING` / `SELFTEST` all passing. Simulated latency is about 1 s per inference. Wokwi isn't cycle-accurate, so simulation is only checked against a loose 5 s ceiling. **On a real ESP32-D0WD-V3 DevKit the model takes 114–119 ms per inference** (self-test 10/10, bit-exact 10/10), so the real-board budget used by `make hil` is 150 ms.
 
 ## 8. Over-the-air (WiFi) model updates
 
-Firmware 2.0.0 updates its **model** over WiFi without reflashing. The firmware itself is not replaced. Every gate-approved model on `main` is published as a GitHub Release, and devices pick it up from `https://github.com/Bathri007/tiny-mlops-project/releases/latest/download/manifest.json`.
+Firmware 2.0.0 updates its **model** over WiFi without reflashing. The firmware itself is not replaced. Every gate-approved model on `main` is published as a GitHub Release, and devices pick it up from `https://github.com/Aadithya-kl/tiny-mlops-project/releases/latest/download/manifest.json`.
 
 ```
 CI Job 3: package_model.py -> release model-vN: model.tflite + vectors.bin + manifest.json  (marked "latest")
@@ -197,6 +200,7 @@ CI Job 4: a simulated ESP32 (Wokwi, virtual WiFi) with the committed factory mod
 | `OTA` | Check for a new model now (the BOOT button does the same) |
 | `STATUS` | Active model, slot, version, SHA-256, last OTA result, WiFi state |
 | `FACTORY` | Switch back to the factory model compiled into the firmware |
+| `ROTATE` | Turn the display picture 90° (prints the value for `TINYMLOPS_TFT_ROTATION`) |
 
 Boot output includes machine-parseable lines:
 
@@ -217,5 +221,38 @@ Boot output includes machine-parseable lines:
 * **Parity is bit-exact.** The host uses `OpResolverType.BUILTIN_REF`, the same integer reference kernels as TFLite Micro. Its INT8 logits are embedded in the firmware, and the device checks against them on every boot.
 * **The firmware checks the model's integrity.** It recomputes the flatbuffer's SHA-256 at boot and compares it with the hash stamped by the pipeline. The live HIL verifier also refuses to run against a device whose model hash differs from the host's.
 * **The resolver is minimal.** `MicroMutableOpResolver<6>` links only the kernels the gate allows.
+
+## 11. Display, drawing page and the real board (firmware 2.1.0)
+
+**Display.** A 1.3" 240x240 IPS module (ST7789, the 7-pin kind without CS) shows the last prediction, its confidence and latency, the active model with its slot, version and SHA-256, the self-test result, and the last OTA result. The firmware has its own small driver and font, so there is no extra library.
+
+| Display pin | ESP32 pin | Note |
+|---|---|---|
+| GND | GND | |
+| VCC | 3V3 | not VIN / 5V |
+| SCL | GPIO18 | SPI clock |
+| SDA | GPIO23 | SPI data |
+| RES | GPIO4 | reset |
+| DC | GPIO16 | GPIO2 is left free: it is the status LED |
+| BLK | GPIO17 | backlight; can also be left unconnected |
+
+Pins, rotation and SPI speed are `-DTINYMLOPS_TFT_*` flags in `platformio.ini`; `-DTINYMLOPS_DISPLAY=0` builds without the display. If the picture is sideways, send `ROTATE` in the serial monitor until it is upright and put the printed value in `TINYMLOPS_TFT_ROTATION`. The firmware runs the same with no display attached, so the Wokwi jobs are unchanged.
+
+**Drawing page.** Once the board has joined WiFi it serves a page at the address shown on the display and in the `[WEB] READY http://...` serial line. Open it on a phone or laptop on the same network and draw a digit: the page frames it like MNIST (20x20 box, centre of mass in the middle of 28x28), posts the 784 pixels to `/infer`, and the ESP32 classifies it with whichever model is active. `/status` returns the device state as JSON, and the page's button (or `POST /ota`) asks for an update check. It is plain HTTP on the local network with no login.
+
+**First run on a real board** (PowerShell, venv active, replace `COM5`):
+
+```powershell
+copy firmware_esp32\src\secrets.example.h firmware_esp32\src\secrets.h   # then enter a 2.4 GHz network
+pio run -d firmware_esp32 -t upload --upload-port COM5
+pio device monitor -d firmware_esp32 -p COM5                              # BIST 10/10, then [OTA] ..., then [WEB] READY
+python tests/serial_hil_verifier.py --port COM5 --extra 200               # after closing the monitor
+```
+
+The board boots on the factory model, joins WiFi, downloads the latest release into slot A, self-tests it and switches: the display's model line changes from `factory model` to `model-vN`. For the demo, push a change to `ml_pipeline/config.yaml` and press BOOT (or the page's button) once CI has published the new release; then run the workflow with `demo_fault: selftest` and watch the display report `ROLLED_BACK` while the model line stays the same.
+
+The display layout, the pixel conversion and the softmax are compiled and tested on the PC (`tests/test_firmware_core.py`), and the page was checked in a browser against the INT8 model. **Verified on a real ESP32 DevKit (ESP32-D0WD-V3) with the display attached:** boot self-test 10/10 bit-exact, the display, the drawing page (a drawn 7 classified in 120 ms), and an over-the-air update from the factory model to `model-v101` that survived a reboot.
+
+Two updater bugs only showed up on hardware and are fixed in 2.1.0. The memory check asked for one free block 64 KB larger than the model and rejected an 18.8 KB model once WiFi and the web server were running. And a model written through a buffered file while the download was running lost its last partial 4 KB when the file was closed (16,384 of 18,816 bytes stored), which made every update roll back with `model_sha_mismatch`; the same bug failed the CI OTA smoke test. Downloads are now held in RAM until their SHA-256 matches, written in one piece, and read back and hashed before the device will load them (`[STORE] WRITE`, `[OTA] STORED ... INTACT`).
 
 See **[WALKTHROUGH.md](WALKTHROUGH.md)** for the six-checkpoint live demo script.

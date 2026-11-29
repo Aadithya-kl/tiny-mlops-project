@@ -5,6 +5,9 @@
 //   core_cli pack <file>                                parse a TMV1 vector pack -> JSON summary
 //   core_cli manifest <file> <cur_ver> <cur_sha> <fw> <ops> <max_bytes>   parse + decide
 //   core_cli cmpver <a> <b>
+//   core_cli ui <ready|result|splash> <out.ppm>         draw a display screen into a 240x240 image
+//   core_cli quant <hex pixels> <scale> <zero_point>    web page pixels -> int8 model input
+//   core_cli softmax <scale> <zero_point> <logit>...    int8 logits -> percentages
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +17,7 @@
 
 #include "manifest.h"
 #include "sha256.h"
+#include "ui_render.h"
 #include "vector_pack.h"
 
 using namespace tinymlops;
@@ -28,6 +32,19 @@ static std::vector<uint8_t> slurp(const char* path) {
   fclose(f);
   return d;
 }
+
+// The display as an in-memory image; counts anything drawn outside the screen.
+struct Canvas : Surface {
+  std::vector<uint16_t> px = std::vector<uint16_t>(kScreenW * kScreenH, 0xF81F);  // magenta = never drawn
+  long clipped = 0;
+  void fill_rect(int x, int y, int w, int h, uint16_t c) override {
+    for (int j = y; j < y + h; ++j)
+      for (int i = x; i < x + w; ++i) {
+        if (i < 0 || j < 0 || i >= kScreenW || j >= kScreenH) { ++clipped; continue; }
+        px[(size_t)j * kScreenW + i] = c;
+      }
+  }
+};
 
 int main(int argc, char** argv) {
   if (argc < 2) return 2;
@@ -70,6 +87,59 @@ int main(int argc, char** argv) {
     printf("{\"parse\":\"ok\",\"version\":%d,\"tag\":\"%s\",\"model_size\":%d,\"model_sha256\":\"%s\","
            "\"model_url\":\"%s\",\"int8_accuracy\":%.6f,\"action\":\"%s\",\"reason\":\"%s\"}\n",
            (int)m.version, m.tag, (int)m.model_size, m.model_sha256, m.model_url, m.int8_accuracy, act, dec.reason);
+    return 0;
+  }
+  if (cmd == "ui" && argc == 4) {
+    Canvas c;
+    const std::string mode = argv[2];
+    if (mode == "splash") {
+      ui_draw_splash(c, "self-test...", "firmware 2.1.0");
+    } else {
+      UiHeader h;
+      snprintf(h.wifi, sizeof(h.wifi), "192.168.137.25");
+      UiPrediction p;
+      snprintf(p.hint, sizeof(p.hint), "http://192.168.137.25");
+      if (mode == "result") {
+        p.seq = 1; p.pred = 7; p.confidence = 98.4f; p.latency_us = 12340;
+        snprintf(p.source, sizeof(p.source), "web");
+      }
+      UiFooter f;
+      snprintf(f.model, sizeof(f.model), "model-v701");
+      f.slot = 'A'; f.version = 701; snprintf(f.sha8, sizeof(f.sha8), "6f50a2f7");
+      f.bist_passed = f.bist_total = f.bitexact = 10; f.integrity_ok = true;
+      snprintf(f.ota, sizeof(f.ota), "UP_TO_DATE same_version");
+      ui_draw_header(c, h);
+      ui_draw_prediction(c, p);
+      ui_draw_footer(c, f);
+    }
+    long undrawn = 0;
+    FILE* out = fopen(argv[3], "wb");
+    if (!out) return 2;
+    fprintf(out, "P6\n%d %d\n255\n", kScreenW, kScreenH);
+    for (uint16_t v : c.px) {
+      if (v == 0xF81F) ++undrawn;
+      const uint8_t rgb[3] = {(uint8_t)((v >> 11) << 3), (uint8_t)(((v >> 5) & 0x3F) << 2), (uint8_t)((v & 0x1F) << 3)};
+      fwrite(rgb, 1, 3, out);
+    }
+    fclose(out);
+    printf("{\"clipped\":%ld,\"undrawn\":%ld}\n", c.clipped, undrawn);
+    return 0;
+  }
+  if (cmd == "quant" && argc == 5) {
+    const size_t n = strlen(argv[2]) / 2;
+    std::vector<int8_t> q(n + 1);
+    if (!hex_pixels_to_int8(argv[2], n, (float)atof(argv[3]), atoi(argv[4]), q.data())) { printf("error\n"); return 0; }
+    for (size_t i = 0; i < n; ++i) printf(i ? ",%d" : "%d", q[i]);
+    printf("\n");
+    return 0;
+  }
+  if (cmd == "softmax" && argc > 4) {
+    std::vector<int8_t> logits;
+    for (int i = 4; i < argc; ++i) logits.push_back((int8_t)atoi(argv[i]));
+    std::vector<float> p(logits.size());
+    softmax_percent(logits.data(), (int)logits.size(), (float)atof(argv[2]), atoi(argv[3]), p.data());
+    for (size_t i = 0; i < p.size(); ++i) printf(i ? ",%.4f" : "%.4f", p[i]);
+    printf("\n");
     return 0;
   }
   if (cmd == "cmpver" && argc == 4) {
