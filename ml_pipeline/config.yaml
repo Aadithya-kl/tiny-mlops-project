@@ -53,15 +53,15 @@ models:
 
 training:
   teacher:
-    epochs: 0
+    epochs: 1
     batch_size: 128
     learning_rate: 0.001
   baseline_student:                # same student architecture, trained on labels only (KD control)
-    epochs: 0
+    epochs: 1
     batch_size: 128
     learning_rate: 0.001
   kd_student:
-    epochs: 0
+    epochs: 1
     batch_size: 128
     learning_rate: 0.001
 
